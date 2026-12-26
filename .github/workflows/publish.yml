@@ -1,0 +1,70 @@
+name: Publish Voice Incubator integration
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 9 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: publish-integration
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.repository == 'JohnTheNerd/integration-voice-incubator' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.plan.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Rebase timer support on upstream main
+        id: plan
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/OHF-Voice/integration-voice-incubator.git refs/heads/main:refs/remotes/vendor/main
+          python .channel/publish.py build "$RUNNER_TEMP/result"
+          if test -f "$RUNNER_TEMP/result/plan.json"; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Test the candidate against Home Assistant
+        if: steps.plan.outputs.changed == 'true'
+        run: |
+          python -m pip install -r requirements_test.txt
+          python -m pytest -q tests/test_voice_incubator.py::test_assist_starts_timer_on_area_list
+          python -m pytest -q
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.changed == 'true'
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/result/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: needs.test.outputs.changed == 'true'
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/result/
+      - name: Update managed branches together
+        if: needs.test.outputs.changed == 'true'
+        run: python3 .channel/publish.py publish "$RUNNER_TEMP/result"
+      - name: Publish or finish the Marketplace release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .channel/release.sh
